@@ -1,0 +1,415 @@
+openapi: 3.1.0
+info:
+  title: Telecom Service Order Management API
+  version: 1.0.0
+  description: >-
+    Initial service order submission and tracking contract. All examples and acceptance data
+    must be synthetic. Only authenticated Order Operators and Order Viewers can access orders.
+    Application-visible untrimmed references are limited to 512 characters; a longer reference
+    receives the standard 400 validation problem. HTTP server or proxy request-size safeguards
+    may reject oversized message framing before application validation.
+x-approved-decisions: [CHK006, CHK007, CHK020, ASCII-reference-trim, activation-omits-service-reference, correlation-id-replacement, bearer-401, public-reference-charset, analysis-remediation, raw-reference-max-512]
+x-review-status: architecture-and-api-approved-2026-12-23
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+tags:
+  - name: Service Orders
+paths:
+  /service-orders:
+    post:
+      tags: [Service Orders]
+      operationId: submitServiceOrder
+      summary: Submit a service order
+      description: >-
+        Requires ORDER_OPERATOR. A user with both ORDER_OPERATOR and ORDER_VIEWER has Operator
+        privileges. The Idempotency-Key is unique across all users of this module for the
+        lifetime of the order. Identical canonical details return the original order; different
+        details return a conflict. References are trimmed before comparison and remain
+        case-sensitive. Unknown JSON properties return 400. If three generated public-reference
+        attempts collide, no order or idempotency binding is stored and a safe retry returns 503.
+      x-required-roles: [ORDER_OPERATOR]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/CorrelationId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/ActivationOrderRequest'
+                - $ref: '#/components/schemas/CancellationOrderRequest'
+              discriminator:
+                propertyName: orderType
+                mapping:
+                  ACTIVATION: '#/components/schemas/ActivationOrderRequest'
+                  CANCELLATION: '#/components/schemas/CancellationOrderRequest'
+      responses:
+        '201':
+          description: A new order was created.
+          headers:
+            Location:
+              description: Relative URL of the order.
+              schema: { type: string }
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceOrder' }
+        '200':
+          description: Identical idempotent retry; the existing order and timestamps are returned.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceOrder' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [Service Orders]
+      operationId: listServiceOrders
+      summary: List and search service orders
+      description: >-
+        Requires ORDER_OPERATOR or ORDER_VIEWER. Filters use exact case-sensitive matching and
+        are combined with AND. Results are ordered by createdAt descending, then orderReference
+        descending. Pages are stable when the matching set is unchanged. New orders between
+        requests can shift page boundaries and totalElements; no cross-request snapshot is
+        promised. A page beyond the last page has an empty items array and the current
+        totalElements. Item rows and totalElements in one response share a read snapshot.
+        Cancellation items include serviceReference; activation items omit it.
+      x-required-roles: [ORDER_OPERATOR, ORDER_VIEWER]
+      parameters:
+        - $ref: '#/components/parameters/OrderReferenceFilter'
+        - $ref: '#/components/parameters/CustomerReferenceFilter'
+        - $ref: '#/components/parameters/ServiceTypeFilter'
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Size'
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Current page of matching service orders.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceOrderPage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /service-orders/{orderReference}:
+    get:
+      tags: [Service Orders]
+      operationId: getServiceOrder
+      summary: Retrieve a service order
+      description: >-
+        Requires ORDER_OPERATOR or ORDER_VIEWER. Cancellation details include serviceReference;
+        activation details omit it.
+      x-required-roles: [ORDER_OPERATOR, ORDER_VIEWER]
+      parameters:
+        - $ref: '#/components/parameters/OrderReferencePath'
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: Matching order.
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/CorrelationId'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceOrder' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        JWT signature, issuer, audience, and expiry are validated. The trusted roles claim
+        supplies ORDER_OPERATOR and/or ORDER_VIEWER. A token with both roles may submit orders.
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: >-
+        Module-wide submission reference. Trim surrounding ASCII spaces and horizontal tabs before validation;
+        internal spaces are invalid. Matching is case-sensitive.
+      schema: { $ref: '#/components/schemas/InputIdempotencyReference' }
+    CorrelationId:
+      name: X-Correlation-ID
+      in: header
+      required: false
+      description: >-
+        Optional caller correlation ID. Any value reaching the application is accepted as input;
+        an invalid or absent value is replaced with a generated safe value without logging or
+        echoing the invalid value. The effective value is returned in the response. Valid values
+        contain 1 to 64 ASCII letters, digits, hyphen, underscore, or period. HTTP transport may
+        reject malformed header framing before the application receives it.
+      schema:
+        type: string
+    OrderReferencePath:
+      name: orderReference
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/InputOrderReference' }
+    OrderReferenceFilter:
+      name: orderReference
+      in: query
+      required: false
+      schema: { $ref: '#/components/schemas/InputOrderReference' }
+    CustomerReferenceFilter:
+      name: customerReference
+      in: query
+      required: false
+      schema: { $ref: '#/components/schemas/InputCustomerReference' }
+    ServiceTypeFilter:
+      name: serviceType
+      in: query
+      required: false
+      schema: { $ref: '#/components/schemas/ServiceType' }
+    StatusFilter:
+      name: status
+      in: query
+      required: false
+      schema: { type: string, enum: [SUBMITTED] }
+    Page:
+      name: page
+      in: query
+      required: false
+      schema: { type: integer, format: int32, minimum: 1, default: 1 }
+    Size:
+      name: size
+      in: query
+      required: false
+      schema: { type: integer, format: int32, minimum: 1, maximum: 100, default: 20 }
+  headers:
+    CorrelationId:
+      description: Effective correlation ID for this request.
+      schema: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$' }
+  schemas:
+    InputCustomerReference:
+      type: string
+      maxLength: 512
+      pattern: '^[ \t]*[A-Za-z0-9._/-]{1,64}[ \t]*$'
+      description: >-
+        Trim only surrounding ASCII spaces and horizontal tabs before validation. The trimmed value must contain 1 to 64
+        ASCII letters, digits, hyphen, underscore, period, or slash, with no internal whitespace.
+        Comparison is case-sensitive. The pattern allows only surrounding ASCII spaces and horizontal tabs and constrains
+        the core value; the 512-character raw maximum is checked before trimming. All other
+        control characters are rejected.
+    InputServiceReference:
+      type: string
+      maxLength: 512
+      pattern: '^[ \t]*[A-Za-z0-9._/-]{1,64}[ \t]*$'
+      description: >-
+        Trim only surrounding ASCII spaces and horizontal tabs before validation. The trimmed value must contain 1 to 64
+        ASCII letters, digits, hyphen, underscore, period, or slash, with no internal whitespace.
+        Comparison is case-sensitive. All other control characters are rejected.
+    InputIdempotencyReference:
+      type: string
+      maxLength: 512
+      pattern: '^[ \t]*[A-Za-z0-9._/-]{1,128}[ \t]*$'
+      description: >-
+        Trim only surrounding ASCII spaces and horizontal tabs before validation. The trimmed value must contain 1 to 128
+        ASCII letters, digits, hyphen, underscore, period, or slash, with no internal whitespace.
+        Uniqueness and comparison are case-sensitive across all users in this module. All other
+        control characters are rejected.
+    InputOrderReference:
+      type: string
+      maxLength: 512
+      pattern: '^[ \t]*[A-Za-z0-9._-]{1,64}[ \t]*$'
+      description: >-
+        Trim only surrounding ASCII spaces and horizontal tabs before validation. The trimmed
+        value must contain 1 to 64 ASCII letters, digits, hyphen, underscore, or period.
+        Unlike external references, the public order reference excludes slash and fits one URL
+        path segment. Comparison is case-sensitive. All other control characters are rejected.
+    CustomerReference:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9._/-]+$'
+      description: Trimmed, case-sensitive reference.
+    ServiceReference:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9._/-]+$'
+      description: Trimmed, case-sensitive reference to the service intended for cancellation.
+    IdempotencyReference:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[A-Za-z0-9._/-]+$'
+    OrderReference:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[A-Za-z0-9._-]+$'
+      description: Generated URL-safe public order reference.
+    ServiceType:
+      type: string
+      enum: [BROADBAND, MOBILE]
+    ActivationOrderRequest:
+      type: object
+      additionalProperties: false
+      required: [customerReference, serviceType, orderType]
+      properties:
+        customerReference: { $ref: '#/components/schemas/InputCustomerReference' }
+        serviceType: { $ref: '#/components/schemas/ServiceType' }
+        orderType: { type: string, const: ACTIVATION }
+      description: >-
+        Activation must omit serviceReference; explicit JSON null is also rejected. Unknown JSON members are rejected with HTTP 400
+        and the standard validation problem response (approved CHK006).
+    CancellationOrderRequest:
+      type: object
+      additionalProperties: false
+      required: [customerReference, serviceType, orderType, serviceReference]
+      properties:
+        customerReference: { $ref: '#/components/schemas/InputCustomerReference' }
+        serviceType: { $ref: '#/components/schemas/ServiceType' }
+        orderType: { type: string, const: CANCELLATION }
+        serviceReference: { $ref: '#/components/schemas/InputServiceReference' }
+      description: >-
+        Service-reference format is checked; service existence is not checked. Unknown JSON
+        members are rejected with HTTP 400 and the standard validation problem response.
+    ServiceOrder:
+      oneOf:
+        - $ref: '#/components/schemas/ActivationOrder'
+        - $ref: '#/components/schemas/CancellationOrder'
+      discriminator:
+        propertyName: orderType
+        mapping:
+          ACTIVATION: '#/components/schemas/ActivationOrder'
+          CANCELLATION: '#/components/schemas/CancellationOrder'
+    ActivationOrder:
+      type: object
+      additionalProperties: false
+      required: [orderReference, customerReference, serviceType, orderType, status, createdAt, updatedAt]
+      properties:
+        orderReference: { $ref: '#/components/schemas/OrderReference' }
+        customerReference: { $ref: '#/components/schemas/CustomerReference' }
+        serviceType: { $ref: '#/components/schemas/ServiceType' }
+        orderType: { type: string, const: ACTIVATION }
+        status: { type: string, const: SUBMITTED }
+        createdAt: { type: string, format: date-time, description: UTC instant serialized with Z }
+        updatedAt: { type: string, format: date-time, description: UTC instant serialized with Z }
+    CancellationOrder:
+      type: object
+      additionalProperties: false
+      required: [orderReference, customerReference, serviceType, orderType, serviceReference, status, createdAt, updatedAt]
+      properties:
+        orderReference: { $ref: '#/components/schemas/OrderReference' }
+        customerReference: { $ref: '#/components/schemas/CustomerReference' }
+        serviceType: { $ref: '#/components/schemas/ServiceType' }
+        orderType: { type: string, const: CANCELLATION }
+        serviceReference: { $ref: '#/components/schemas/ServiceReference' }
+        status: { type: string, const: SUBMITTED }
+        createdAt: { type: string, format: date-time, description: UTC instant serialized with Z }
+        updatedAt: { type: string, format: date-time, description: UTC instant serialized with Z }
+    ServiceOrderPage:
+      type: object
+      additionalProperties: false
+      required: [items, page, size, totalElements]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ServiceOrder' }
+        page: { type: integer, minimum: 1 }
+        size: { type: integer, minimum: 1, maximum: 100 }
+        totalElements: { type: integer, format: int64, minimum: 0 }
+    FieldViolation:
+      type: object
+      additionalProperties: false
+      required: [field, message]
+      properties:
+        field: { type: string }
+        message: { type: string }
+    Problem:
+      type: object
+      description: Problem Details-style error; details never echo secrets or full order data.
+      required: [type, title, status, detail, correlationId]
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        correlationId: { type: string }
+        violations:
+          type: array
+          items: { $ref: '#/components/schemas/FieldViolation' }
+    ValidationProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          required: [violations]
+          properties:
+            violations:
+              type: array
+              minItems: 1
+              items: { $ref: '#/components/schemas/FieldViolation' }
+  responses:
+    BadRequest:
+      description: >-
+        Invalid field, query, or path; missing idempotency reference; or unknown JSON property.
+        A field violation names the invalid or unknown field without echoing its sensitive value.
+      headers:
+        X-Correlation-ID: { $ref: '#/components/headers/CorrelationId' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/ValidationProblem' }
+    Unauthorized:
+      description: Authentication is absent or invalid; the challenge contains no sensitive information.
+      headers:
+        X-Correlation-ID: { $ref: '#/components/headers/CorrelationId' }
+        WWW-Authenticate:
+          description: >-
+            Bearer challenge on every 401. Safe standards-compliant auth parameters such as
+            error="invalid_token" may be present. Never include tokens, credentials, customer
+            data, order details, or untrusted raw header values.
+          schema: { type: string, pattern: '^Bearer(?: .+)?$' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Authenticated identity lacks the required role.
+      headers:
+        X-Correlation-ID: { $ref: '#/components/headers/CorrelationId' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: Idempotency reference already belongs to different order details.
+      headers:
+        X-Correlation-ID: { $ref: '#/components/headers/CorrelationId' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: No order has the requested reference.
+      headers:
+        X-Correlation-ID: { $ref: '#/components/headers/CorrelationId' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unavailable:
+      description: >-
+        Transient creation failure after three public-reference generation collisions; no order
+        or idempotency binding was persisted. The caller may retry with the same Idempotency-Key.
+      headers:
+        X-Correlation-ID: { $ref: '#/components/headers/CorrelationId' }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
